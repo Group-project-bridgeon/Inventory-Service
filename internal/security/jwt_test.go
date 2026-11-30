@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -57,6 +59,7 @@ func TestJWTContract(t *testing.T) {
 		valid  bool
 	}{
 		{name: "valid", valid: true},
+		{name: "multi audience valid", change: func(c jwt.MapClaims) { c["aud"] = []string{"erp-api", "erp-inventory"} }, valid: true},
 		{name: "empty permissions authenticated", change: func(c jwt.MapClaims) { c["permissions"] = []string{} }, valid: true},
 		{name: "wrong key", key: wrongKey},
 		{name: "HS256", method: jwt.SigningMethodHS256, key: []byte("test-only-secret")},
@@ -68,6 +71,8 @@ func TestJWTContract(t *testing.T) {
 			c["nbf"] = c["iat"]
 			c["exp"] = time.Now().Unix() - 1
 		}},
+		{name: "machine kind rejected", change: func(c jwt.MapClaims) { c["token_kind"] = "machine" }, valid: false},
+		{name: "machine client rejected", change: func(c jwt.MapClaims) { c["client_id"] = "e28b7175-11a0-4ef7-af75-6b3b868a8838" }, valid: false},
 		{name: "future nbf", change: func(c jwt.MapClaims) { c["nbf"] = time.Now().Unix() + 60 }},
 		{name: "future iat", change: func(c jwt.MapClaims) { c["iat"] = time.Now().Unix() + 60; c["nbf"] = c["iat"] }},
 		{name: "string timestamp", change: func(c jwt.MapClaims) { c["iat"] = "123" }},
@@ -136,6 +141,19 @@ func TestJWTContract(t *testing.T) {
 			t.Fatal("accepted malformed JWT")
 		}
 	}
+
+	// Verify ErrExpiredToken
+	expiredClaims := validClaims()
+	expiredClaims["iat"] = time.Now().Unix() - 600
+	expiredClaims["nbf"] = expiredClaims["iat"]
+	expiredClaims["exp"] = time.Now().Unix() - 1
+	expiredRaw, err := jwt.NewWithClaims(jwt.SigningMethodRS256, expiredClaims).SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Verify(expiredRaw); !errors.Is(err, ErrExpiredToken) {
+		t.Fatalf("expected ErrExpiredToken, got %v", err)
+	}
 }
 
 func TestPublicKeyConfiguration(t *testing.T) {
@@ -199,18 +217,40 @@ func TestMiddleware(t *testing.T) {
 		return raw
 	}
 	valid := sign([]string{"catalog.products:read"})
+
+	expiredClaims := validClaims()
+	expiredClaims["iat"] = time.Now().Unix() - 600
+	expiredClaims["nbf"] = expiredClaims["iat"]
+	expiredClaims["exp"] = time.Now().Unix() - 1
+	expiredToken, _ := jwt.NewWithClaims(jwt.SigningMethodRS256, expiredClaims).SignedString(key)
+
+	machineClaims := validClaims()
+	machineClaims["token_kind"] = "machine"
+	machineClaims["client_id"] = "e28b7175-11a0-4ef7-af75-6b3b868a8838"
+	machineToken, _ := jwt.NewWithClaims(jwt.SigningMethodRS256, machineClaims).SignedString(key)
+
 	for _, tc := range []struct {
-		name    string
-		headers []string
-		code    int
+		name          string
+		headers       []string
+		code          int
+		expectedError string
 	}{
-		{"missing", nil, 401}, {"empty", []string{""}, 401}, {"scheme", []string{"Basic " + valid}, 401}, {"no token", []string{"Bearer"}, 401}, {"extra", []string{"Bearer " + valid + " extra"}, 401}, {"duplicate", []string{"Bearer " + valid, "Bearer " + valid}, 401},
-		{"valid", []string{"Bearer " + valid}, 204}, {"case insensitive scheme", []string{"bearer " + valid}, 204},
-		{"missing permission", []string{"Bearer " + sign([]string{"catalog.products:create"})}, 403},
-		{"empty permissions", []string{"Bearer " + sign([]string{})}, 403},
-		{"wildcard", []string{"Bearer " + sign([]string{"catalog.products:*"})}, 403},
-		{"admin", []string{"Bearer " + sign([]string{"admin:all"})}, 403},
-		{"case sensitive grant", []string{"Bearer " + sign([]string{"catalog.products:Read"})}, 403},
+		{"missing", nil, 401, "authorization header is required"},
+		{"empty", []string{""}, 401, "authorization header is required"},
+		{"scheme", []string{"Basic " + valid}, 401, "authorization header must be in Bearer {token} format"},
+		{"no token", []string{"Bearer"}, 401, "authorization header must be in Bearer {token} format"},
+		{"extra", []string{"Bearer " + valid + " extra"}, 401, "authorization header must be in Bearer {token} format"},
+		{"duplicate", []string{"Bearer " + valid, "Bearer " + valid}, 401, "authorization header must be in Bearer {token} format"},
+		{"expired token", []string{"Bearer " + expiredToken}, 401, "token has expired"},
+		{"machine token", []string{"Bearer " + machineToken}, 401, "invalid or malformed token"},
+		{"invalid token", []string{"Bearer invalid.token.payload"}, 401, "invalid or malformed token"},
+		{"valid", []string{"Bearer " + valid}, 204, ""},
+		{"case insensitive scheme", []string{"bearer " + valid}, 204, ""},
+		{"missing permission", []string{"Bearer " + sign([]string{"catalog.products:create"})}, 403, ""},
+		{"empty permissions", []string{"Bearer " + sign([]string{})}, 403, ""},
+		{"wildcard", []string{"Bearer " + sign([]string{"catalog.products:*"})}, 403, ""},
+		{"admin", []string{"Bearer " + sign([]string{"admin:all"})}, 403, ""},
+		{"case sensitive grant", []string{"Bearer " + sign([]string{"catalog.products:Read"})}, 403, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			called := false
@@ -231,6 +271,20 @@ func TestMiddleware(t *testing.T) {
 			r.ServeHTTP(w, req)
 			if w.Code != tc.code || called != (tc.code == 204) {
 				t.Fatalf("status=%d handler=%v", w.Code, called)
+			}
+			if tc.code == 401 {
+				if got := w.Header().Get("WWW-Authenticate"); got != "Bearer" {
+					t.Errorf("expected WWW-Authenticate: Bearer, got %q", got)
+				}
+				if tc.expectedError != "" {
+					var body map[string]string
+					if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+						t.Fatalf("failed to decode response JSON: %v", err)
+					}
+					if body["error"] != tc.expectedError {
+						t.Errorf("error = %q; want %q", body["error"], tc.expectedError)
+					}
+				}
 			}
 		})
 	}

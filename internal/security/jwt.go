@@ -17,7 +17,10 @@ import (
 
 const MaxAccessTokenLifetime = 15 * time.Minute
 
-var ErrInvalidToken = errors.New("invalid access token")
+var (
+	ErrInvalidToken = errors.New("invalid access token")
+	ErrExpiredToken = errors.New("token has expired")
+)
 
 type Claims struct {
 	UserID uuid.UUID `json:"user_id"`
@@ -36,6 +39,12 @@ func (c *Claims) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
+	if _, ok := fields["token_kind"]; ok {
+		return ErrInvalidToken
+	}
+	if _, ok := fields["client_id"]; ok {
+		return ErrInvalidToken
+	}
 	for _, name := range []string{"iat", "nbf", "exp"} {
 		var number any
 		if err := json.Unmarshal(fields[name], &number); err != nil {
@@ -48,8 +57,17 @@ func (c *Claims) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, (*plainClaims)(c))
 }
 
+func (c Claims) HasAudience(target string) bool {
+	for _, a := range c.Audience {
+		if a == target {
+			return true
+		}
+	}
+	return false
+}
+
 func (c Claims) Validate() error {
-	if c.UserID == uuid.Nil || c.Subject != c.UserID.String() || c.TokenVersion == nil || *c.TokenVersion < 0 || c.Permissions == nil {
+	if (len(c.Audience) > 0 && !c.HasAudience("erp-api")) || c.UserID == uuid.Nil || c.Subject != c.UserID.String() || c.TokenVersion == nil || *c.TokenVersion < 0 || c.Permissions == nil {
 		return ErrInvalidToken
 	}
 	for _, p := range c.Permissions {
@@ -115,7 +133,13 @@ func (v *Verifier) Verify(raw string) (*Claims, error) {
 		}
 		return v.key, nil
 	}, jwt.WithValidMethods([]string{"RS256"}), jwt.WithExpirationRequired(), jwt.WithIssuer(v.issuer), jwt.WithAudience(v.audience), jwt.WithIssuedAt())
-	if err != nil || !token.Valid {
+	if err != nil {
+		if errors.Is(err, jwt.ErrTokenExpired) && !errors.Is(err, ErrInvalidToken) && !errors.Is(err, jwt.ErrTokenSignatureInvalid) && !errors.Is(err, jwt.ErrTokenMalformed) && !errors.Is(err, jwt.ErrTokenInvalidIssuer) && !errors.Is(err, jwt.ErrTokenInvalidAudience) && !errors.Is(err, jwt.ErrTokenNotValidYet) && !errors.Is(err, jwt.ErrTokenUsedBeforeIssued) {
+			return nil, ErrExpiredToken
+		}
+		return nil, ErrInvalidToken
+	}
+	if !token.Valid {
 		return nil, ErrInvalidToken
 	}
 	claims, ok := token.Claims.(*Claims)
